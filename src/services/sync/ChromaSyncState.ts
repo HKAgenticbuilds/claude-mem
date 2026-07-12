@@ -75,5 +75,18 @@ export const ChromaSyncState = {
     const all = load();
     all[project] = { ...marks };
     persist();
+  },
+
+  /**
+   * Drop every project's watermarks. Used by collection recovery: after the
+   * Chroma collection is deleted, all watermarks are lies — resetting them
+   * makes the next backfill re-sync everything from SQLite. The state file
+   * is persisted as `{}` (not removed) so the one-time bootstrap-from-Chroma
+   * path stays skipped; zero watermarks alone drive the full re-sync.
+   */
+  reset(): void {
+    logger.warn('CHROMA_SYNC', 'Resetting all sync watermarks');
+    cache = {};
+    persist();
   }
 };
