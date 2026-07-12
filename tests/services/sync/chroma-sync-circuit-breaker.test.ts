@@ -22,8 +22,11 @@ const DETERMINISTIC_ERROR = new Error(
 );
 
 const chromaSyncStatics = ChromaSync as unknown as {
-  breakerStates: Map<string, { consecutiveFailures: number; openUntilEpochMs: number; recovering: boolean }>;
+  breakerStates: Map<string, { consecutiveFailures: number; openUntilEpochMs: number; recovering: boolean; lastRecoveryEpochMs: number }>;
   backfillStore: unknown;
+  backfillInProgress: boolean;
+  rebuildPending: boolean;
+  lastBatchByCollection: Map<string, { endedAtEpochMs: number; durationMs: number }>;
   BREAKER_THRESHOLD: number;
   getPacingDelayMs(batchMs: number, dutyCycle: number): number;
   backfillAllProjects(store: unknown): Promise<void>;
@@ -51,7 +54,10 @@ function makeDoc(id: string) {
 
 beforeEach(() => {
   chromaSyncStatics.breakerStates.clear();
+  chromaSyncStatics.lastBatchByCollection.clear();
   chromaSyncStatics.backfillStore = null;
+  chromaSyncStatics.backfillInProgress = false;
+  chromaSyncStatics.rebuildPending = false;
   (ChromaSyncState as { reset(): void }).reset = mock(() => {});
 });
 
@@ -149,6 +155,60 @@ describe('ChromaSync circuit breaker', () => {
     expect(callTool.mock.calls.length).toBe(callsBefore);
   });
 
+  it('queues the rebuild when the trip happens during an active backfill', async () => {
+    const realBackfill = chromaSyncStatics.backfillAllProjects;
+    const backfillMock = mock(async () => {});
+    (ChromaSync as unknown as { backfillAllProjects: unknown }).backfillAllProjects = backfillMock;
+    try {
+      const callTool = installCallTool(async (toolName) => {
+        if (toolName === 'chroma_add_documents') {
+          throw DETERMINISTIC_ERROR;
+        }
+        return {};
+      });
+      chromaSyncStatics.backfillStore = { fake: true };
+      chromaSyncStatics.backfillInProgress = true;
+
+      const sync = new ChromaSync('breaker-midbackfill');
+      for (let i = 0; i < chromaSyncStatics.BREAKER_THRESHOLD; i++) {
+        await sync.addDocuments([makeDoc(`d${i}`)]);
+      }
+
+      // Collection dropped, but the nested rebuild is queued for the tail of
+      // the in-flight run instead of being swallowed by the re-entrancy guard.
+      expect(toolCalls(callTool, 'chroma_delete_collection')).toBe(1);
+      expect(backfillMock.mock.calls.length).toBe(0);
+      expect(chromaSyncStatics.rebuildPending).toBe(true);
+    } finally {
+      chromaSyncStatics.backfillInProgress = false;
+      (ChromaSync as unknown as { backfillAllProjects: unknown }).backfillAllProjects = realBackfill;
+    }
+  });
+
+  it('does not rebuild again when the breaker re-trips within the recovery cooldown', async () => {
+    const callTool = installCallTool(async (toolName) => {
+      if (toolName === 'chroma_add_documents') {
+        throw DETERMINISTIC_ERROR;
+      }
+      return {};
+    });
+
+    const sync = new ChromaSync('breaker-storm');
+    // First trip: recovery runs (delete + reset), breaker closes.
+    for (let i = 0; i < chromaSyncStatics.BREAKER_THRESHOLD; i++) {
+      await sync.addDocuments([makeDoc(`a${i}`)]);
+    }
+    // Second trip immediately after: storm guard must hold the breaker open
+    // instead of dropping the collection again.
+    for (let i = 0; i < chromaSyncStatics.BREAKER_THRESHOLD; i++) {
+      await sync.addDocuments([makeDoc(`b${i}`)]);
+    }
+
+    expect(toolCalls(callTool, 'chroma_delete_collection')).toBe(1);
+    const state = chromaSyncStatics.breakerStates.get(sync.getCollectionName())!;
+    expect(state.openUntilEpochMs).toBeGreaterThan(Date.now());
+  });
+
   it('defers the rebuild when CLAUDE_MEM_CHROMA_REBUILD_MODE=deferred', async () => {
     const realBackfill = chromaSyncStatics.backfillAllProjects;
     const backfillMock = mock(async () => {});
@@ -213,5 +273,24 @@ describe('bulk write pacing', () => {
 
   it('caps a single pause at 60s regardless of batch duration', () => {
     expect(chromaSyncStatics.getPacingDelayMs(600_000, 10)).toBe(60_000);
+  });
+
+  it('enforces the gap across addDocuments calls (bulk rebuilds send one call per outer chunk)', async () => {
+    installCallTool(async () => ({}));
+    const sync = new ChromaSync('pacing-crosscall');
+
+    // Simulate a just-finished heavy batch on this collection: at the default
+    // 50% duty cycle, the next write owes a pause equal to its duration.
+    chromaSyncStatics.lastBatchByCollection.set(sync.getCollectionName(), {
+      endedAtEpochMs: Date.now(),
+      durationMs: 120
+    });
+
+    const startedAt = Date.now();
+    await sync.addDocuments([makeDoc('paced')]);
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(100);
+
+    // The batch that just ran must have re-armed the gate for the next call.
+    expect(chromaSyncStatics.lastBatchByCollection.has(sync.getCollectionName())).toBe(true);
   });
 });

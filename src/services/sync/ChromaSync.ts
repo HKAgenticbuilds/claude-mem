@@ -121,6 +121,23 @@ export class ChromaSync {
     consecutiveFailures: number;
     openUntilEpochMs: number;
     recovering: boolean;
+    lastRecoveryEpochMs: number;
+  }>();
+  /**
+   * Set when the breaker trips while backfillAllProjects is already running:
+   * its re-entrancy guard would swallow the rebuild, leaving the freshly
+   * dropped collection empty until the next worker start. backfillAllProjects
+   * re-runs itself once after finishing when this is set.
+   */
+  private static rebuildPending = false;
+  /**
+   * Cross-call pacing state: bulk rebuilds send one addDocuments call per
+   * outer batch (see backfillKind), so the pause has to be enforced BETWEEN
+   * calls, keyed by when the previous batch ended and how long it took.
+   */
+  private static lastBatchByCollection = new Map<string, {
+    endedAtEpochMs: number;
+    durationMs: number;
   }>();
   /**
    * Bumped by collection recovery so every live ChromaSync instance's
@@ -182,7 +199,7 @@ export class ChromaSync {
   private breakerState() {
     let state = ChromaSync.breakerStates.get(this.collectionName);
     if (!state) {
-      state = { consecutiveFailures: 0, openUntilEpochMs: 0, recovering: false };
+      state = { consecutiveFailures: 0, openUntilEpochMs: 0, recovering: false, lastRecoveryEpochMs: 0 };
       ChromaSync.breakerStates.set(this.collectionName, state);
     }
     return state;
@@ -242,6 +259,26 @@ export class ChromaSync {
     return Math.min(Math.round(batchMs * (100 - dutyCycle) / dutyCycle), 60_000);
   }
 
+  /**
+   * Wait out the duty-cycle gap owed by the previous batch on this
+   * collection, wherever that batch came from — bulk rebuilds issue one
+   * addDocuments call per outer chunk (backfillKind), so an in-call check
+   * would never pause. The gap is proportional to the previous batch's
+   * duration: a 7-document live sync earns a negligible gap, a heavy
+   * embedding batch earns a matching pause.
+   */
+  private async pacingGate(dutyCycle: number): Promise<void> {
+    const last = ChromaSync.lastBatchByCollection.get(this.collectionName);
+    if (!last) {
+      return;
+    }
+    const requiredGapMs = ChromaSync.getPacingDelayMs(last.durationMs, dutyCycle);
+    const remainingMs = last.endedAtEpochMs + requiredGapMs - Date.now();
+    if (remainingMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, remainingMs));
+    }
+  }
+
   private static getRebuildMode(): 'auto' | 'deferred' {
     const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
     const raw = process.env.CLAUDE_MEM_CHROMA_REBUILD_MODE
@@ -281,6 +318,21 @@ export class ChromaSync {
     if (state.recovering) {
       return;
     }
+
+    // Recovery-storm guard: if the previous recovery of this collection was
+    // less than a cooldown ago and we tripped again, the failure is
+    // persistent — dropping and rebuilding in a loop would burn CPU forever.
+    // Hold the breaker open instead.
+    if (Date.now() - state.lastRecoveryEpochMs < ChromaSync.BREAKER_RECOVERY_COOLDOWN_MS) {
+      state.openUntilEpochMs = Date.now() + ChromaSync.BREAKER_RECOVERY_COOLDOWN_MS;
+      state.consecutiveFailures = 0;
+      logger.error('CHROMA_SYNC', 'Breaker re-tripped shortly after a recovery — holding open instead of rebuilding again', {
+        collection: this.collectionName,
+        cooldownMs: ChromaSync.BREAKER_RECOVERY_COOLDOWN_MS
+      });
+      return;
+    }
+    state.lastRecoveryEpochMs = Date.now();
     state.recovering = true;
 
     logger.error('CHROMA_SYNC', 'Circuit breaker tripped — dropping collection and rebuilding from SQLite', {
@@ -301,6 +353,14 @@ export class ChromaSync {
 
       if (ChromaSync.getRebuildMode() === 'deferred') {
         logger.warn('CHROMA_SYNC', 'Rebuild mode is deferred — collection rebuilds on next worker start', {
+          collection: this.collectionName
+        });
+      } else if (ChromaSync.backfillInProgress) {
+        // Tripped from inside a running backfill: its re-entrancy guard
+        // would swallow a nested rebuild call. Queue one instead —
+        // backfillAllProjects re-runs itself after the current pass.
+        ChromaSync.rebuildPending = true;
+        logger.warn('CHROMA_SYNC', 'Recovery during active backfill — rebuild queued to run when it finishes', {
           collection: this.collectionName
         });
       } else if (ChromaSync.backfillStore) {
@@ -521,6 +581,7 @@ export class ChromaSync {
     const dutyCycle = ChromaSync.getBackfillDutyCycle();
     for (let i = 0; i < documents.length; i += this.BATCH_SIZE) {
       const batch = documents.slice(i, i + this.BATCH_SIZE);
+      await this.pacingGate(dutyCycle);
       const batchStartedAt = Date.now();
 
       const cleanMetadatas = batch.map(d =>
@@ -585,13 +646,13 @@ export class ChromaSync {
         }
       }
 
-      const hasMoreBatches = i + this.BATCH_SIZE < documents.length;
-      if (hasMoreBatches) {
-        const pacingMs = ChromaSync.getPacingDelayMs(Date.now() - batchStartedAt, dutyCycle);
-        if (pacingMs > 0) {
-          await new Promise(resolve => setTimeout(resolve, pacingMs));
-        }
-      }
+      // Record even for failed batches — the embedding CPU was burned either
+      // way, and the next batch (from this call OR the next backfillKind
+      // chunk) must still respect the duty cycle.
+      ChromaSync.lastBatchByCollection.set(this.collectionName, {
+        endedAtEpochMs: Date.now(),
+        durationMs: Date.now() - batchStartedAt
+      });
     }
 
     logger.debug('CHROMA_SYNC', 'Documents added', {
@@ -1212,6 +1273,16 @@ export class ChromaSync {
       }
     } finally {
       ChromaSync.backfillInProgress = false;
+    }
+
+    // A circuit-breaker recovery that fired while this run was in flight
+    // dropped the collection but could not rebuild it (the re-entrancy guard
+    // above would have swallowed the nested call). Re-run once now so the
+    // fresh collection does not stay empty until the next worker start.
+    if (ChromaSync.rebuildPending) {
+      ChromaSync.rebuildPending = false;
+      logger.info('CHROMA_SYNC', 'Re-running backfill after mid-run collection recovery');
+      await ChromaSync.backfillAllProjects(store);
     }
   }
 
