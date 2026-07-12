@@ -25,6 +25,8 @@ const chromaSyncStatics = ChromaSync as unknown as {
   breakerStates: Map<string, { consecutiveFailures: number; openUntilEpochMs: number; recovering: boolean }>;
   backfillStore: unknown;
   BREAKER_THRESHOLD: number;
+  getPacingDelayMs(batchMs: number, dutyCycle: number): number;
+  backfillAllProjects(store: unknown): Promise<void>;
 };
 
 const managerStatics = ChromaMcpManager as unknown as { instance: unknown };
@@ -147,6 +149,34 @@ describe('ChromaSync circuit breaker', () => {
     expect(callTool.mock.calls.length).toBe(callsBefore);
   });
 
+  it('defers the rebuild when CLAUDE_MEM_CHROMA_REBUILD_MODE=deferred', async () => {
+    const realBackfill = chromaSyncStatics.backfillAllProjects;
+    const backfillMock = mock(async () => {});
+    (ChromaSync as unknown as { backfillAllProjects: unknown }).backfillAllProjects = backfillMock;
+    process.env.CLAUDE_MEM_CHROMA_REBUILD_MODE = 'deferred';
+    try {
+      const callTool = installCallTool(async (toolName) => {
+        if (toolName === 'chroma_add_documents') {
+          throw DETERMINISTIC_ERROR;
+        }
+        return {};
+      });
+      chromaSyncStatics.backfillStore = { fake: true };
+
+      const sync = new ChromaSync('breaker-deferred');
+      for (let i = 0; i < chromaSyncStatics.BREAKER_THRESHOLD; i++) {
+        await sync.addDocuments([makeDoc(`d${i}`)]);
+      }
+
+      // Collection dropped and watermarks reset, but no immediate rebuild.
+      expect(toolCalls(callTool, 'chroma_delete_collection')).toBe(1);
+      expect(backfillMock.mock.calls.length).toBe(0);
+    } finally {
+      delete process.env.CLAUDE_MEM_CHROMA_REBUILD_MODE;
+      (ChromaSync as unknown as { backfillAllProjects: unknown }).backfillAllProjects = realBackfill;
+    }
+  });
+
   it('invalidates every instance ensure-collection cache after recovery', async () => {
     const callTool = installCallTool(async (toolName) => {
       if (toolName === 'chroma_add_documents') {
@@ -165,5 +195,23 @@ describe('ChromaSync circuit breaker', () => {
     // collection before its next write instead of trusting its cached flag.
     await sync.addDocuments([makeDoc('after-recovery')]).catch(() => {});
     expect(toolCalls(callTool, 'chroma_create_collection')).toBe(createCallsAfterTrip + 1);
+  });
+});
+
+describe('bulk write pacing', () => {
+  it('sleeps proportionally to batch duration at the configured duty cycle', () => {
+    // duty = batch / (batch + sleep): 50% → sleep equals batch time.
+    expect(chromaSyncStatics.getPacingDelayMs(1000, 50)).toBe(1000);
+    expect(chromaSyncStatics.getPacingDelayMs(1000, 25)).toBe(3000);
+    expect(chromaSyncStatics.getPacingDelayMs(300, 75)).toBe(100);
+  });
+
+  it('disables pacing at 100% duty cycle and for zero-length batches', () => {
+    expect(chromaSyncStatics.getPacingDelayMs(1000, 100)).toBe(0);
+    expect(chromaSyncStatics.getPacingDelayMs(0, 50)).toBe(0);
+  });
+
+  it('caps a single pause at 60s regardless of batch duration', () => {
+    expect(chromaSyncStatics.getPacingDelayMs(600_000, 10)).toBe(60_000);
   });
 });

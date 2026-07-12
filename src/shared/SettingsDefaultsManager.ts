@@ -64,6 +64,8 @@ export interface SettingsDefaults {
   CLAUDE_MEM_CHROMA_TENANT: string;
   CLAUDE_MEM_CHROMA_DATABASE: string;
   CLAUDE_MEM_CHROMA_PREWARM_TIMEOUT_MS: string;
+  CLAUDE_MEM_CHROMA_BACKFILL_DUTY_CYCLE: string;
+  CLAUDE_MEM_CHROMA_REBUILD_MODE: string;
   CLAUDE_MEM_TELEGRAM_ENABLED: string;
   CLAUDE_MEM_TELEGRAM_BOT_TOKEN: string;
   CLAUDE_MEM_TELEGRAM_CHAT_ID: string;
@@ -148,6 +150,8 @@ export class SettingsDefaultsManager {
     CLAUDE_MEM_CHROMA_TENANT: 'default_tenant',
     CLAUDE_MEM_CHROMA_DATABASE: 'default_database',
     CLAUDE_MEM_CHROMA_PREWARM_TIMEOUT_MS: '120000',
+    CLAUDE_MEM_CHROMA_BACKFILL_DUTY_CYCLE: '50',  // Percent of wall-clock time bulk chroma writes may burn CPU (10-100). 50 = after each batch, sleep as long as the batch took. 100 = no pacing.
+    CLAUDE_MEM_CHROMA_REBUILD_MODE: 'auto',       // 'auto': circuit-breaker recovery rebuilds the collection immediately (paced). 'deferred': recovery only drops + resets; rebuild happens on next worker start.
     CLAUDE_MEM_TELEGRAM_ENABLED: 'true',
     CLAUDE_MEM_TELEGRAM_BOT_TOKEN: '',
     CLAUDE_MEM_TELEGRAM_CHAT_ID: '',

@@ -11,6 +11,8 @@ import { ParsedObservation, ParsedSummary } from '../../sdk/parser.js';
 import type { SessionStore as SessionStoreType } from '../sqlite/SessionStore.js';
 import { logger } from '../../utils/logger.js';
 import { ChromaUnavailableError } from '../worker/search/errors.js';
+import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
+import { USER_SETTINGS_PATH } from '../../shared/paths.js';
 import { normalizePlatformSource } from '../../shared/platform-source.js';
 import type * as SqliteFilesModule from '../sqlite/observations/files.js';
 
@@ -210,6 +212,43 @@ export class ChromaSync {
     this.breakerState().consecutiveFailures = 0;
   }
 
+  /**
+   * Duty-cycle pacing for bulk writes (issue #3202 follow-up).
+   *
+   * Embedding runs on the chroma-mcp python's CPU during each add call; an
+   * unpaced multi-thousand-document backfill saturates several cores for its
+   * entire duration (observed: ~370% CPU during a full rebuild). Sleeping
+   * between batches proportionally to how long the batch took caps the
+   * average CPU at dutyCycle percent — the work takes longer but the machine
+   * stays usable. Live syncs are single-batch and never pause.
+   */
+  private static getBackfillDutyCycle(): number {
+    const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
+    const raw = process.env.CLAUDE_MEM_CHROMA_BACKFILL_DUTY_CYCLE
+      ?? settings.CLAUDE_MEM_CHROMA_BACKFILL_DUTY_CYCLE;
+    const parsed = Number.parseInt(raw ?? '', 10);
+    if (Number.isFinite(parsed) && parsed >= 10 && parsed <= 100) {
+      return parsed;
+    }
+    return 50;
+  }
+
+  /** Pure pacing math, exposed for tests: batch of `batchMs` at `dutyCycle`% → sleep this long. */
+  private static getPacingDelayMs(batchMs: number, dutyCycle: number): number {
+    if (dutyCycle >= 100 || batchMs <= 0) {
+      return 0;
+    }
+    // duty = batchMs / (batchMs + delay)  =>  delay = batchMs * (100 - duty) / duty
+    return Math.min(Math.round(batchMs * (100 - dutyCycle) / dutyCycle), 60_000);
+  }
+
+  private static getRebuildMode(): 'auto' | 'deferred' {
+    const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
+    const raw = process.env.CLAUDE_MEM_CHROMA_REBUILD_MODE
+      ?? settings.CLAUDE_MEM_CHROMA_REBUILD_MODE;
+    return raw === 'deferred' ? 'deferred' : 'auto';
+  }
+
   private async recordBatchFailure(error: unknown): Promise<void> {
     if (!ChromaSync.isDeterministicToolError(error)) {
       return;
@@ -260,7 +299,11 @@ export class ChromaSync {
       state.consecutiveFailures = 0;
       state.openUntilEpochMs = 0;
 
-      if (ChromaSync.backfillStore) {
+      if (ChromaSync.getRebuildMode() === 'deferred') {
+        logger.warn('CHROMA_SYNC', 'Rebuild mode is deferred — collection rebuilds on next worker start', {
+          collection: this.collectionName
+        });
+      } else if (ChromaSync.backfillStore) {
         await ChromaSync.backfillAllProjects(ChromaSync.backfillStore);
       } else {
         logger.warn('CHROMA_SYNC', 'No backfill store registered — collection rebuilds on next worker start', {
@@ -475,8 +518,10 @@ export class ChromaSync {
     const chromaMcp = ChromaMcpManager.getInstance();
 
     let written = 0;
+    const dutyCycle = ChromaSync.getBackfillDutyCycle();
     for (let i = 0; i < documents.length; i += this.BATCH_SIZE) {
       const batch = documents.slice(i, i + this.BATCH_SIZE);
+      const batchStartedAt = Date.now();
 
       const cleanMetadatas = batch.map(d =>
         Object.fromEntries(
@@ -537,6 +582,14 @@ export class ChromaSync {
             requested: documents.length
           });
           break;
+        }
+      }
+
+      const hasMoreBatches = i + this.BATCH_SIZE < documents.length;
+      if (hasMoreBatches) {
+        const pacingMs = ChromaSync.getPacingDelayMs(Date.now() - batchStartedAt, dutyCycle);
+        if (pacingMs > 0) {
+          await new Promise(resolve => setTimeout(resolve, pacingMs));
         }
       }
     }

@@ -219,6 +219,10 @@ export class ChromaMcpManager {
 
     logger.info('CHROMA_MCP', 'Connected to chroma-mcp successfully');
 
+    // Background-service etiquette: embedding work must yield to the user's
+    // interactive processes. Best-effort, POSIX only.
+    void this.reniceSubprocessTree();
+
     const currentTransport = this.transport;
     const currentTrackedPid = (this.transport as unknown as { _process?: ChildProcess })._process?.pid;
     this.transport.onclose = () => {
@@ -844,6 +848,37 @@ export class ChromaMcpManager {
    * Returned bottom-up (leaves first) so callers can signal leaves before
    * their ancestors. Best-effort: missing pgrep / non-zero exits return [].
    */
+  /**
+   * Lower the scheduling priority of the chroma-mcp subprocess tree so
+   * embedding CPU (onnxruntime saturates several cores during bulk syncs —
+   * observed ~370% during a full rebuild, issue #3202) always yields to the
+   * user's interactive work. The python grandchild is already running by the
+   * time the MCP handshake completes, so a single post-connect pass reaches
+   * the whole tree. Best-effort: a failed renice never affects the
+   * connection. No-op on Windows.
+   */
+  private async reniceSubprocessTree(): Promise<void> {
+    if (process.platform === 'win32') {
+      return;
+    }
+    const rootPid = (this.transport as unknown as { _process?: ChildProcess })?._process?.pid;
+    if (!rootPid) {
+      return;
+    }
+    try {
+      const descendants = await ChromaMcpManager.collectDescendantPids(rootPid);
+      const pids = [rootPid, ...descendants].map(String);
+      await execFileAsync('renice', ['10', '-p', ...pids], { timeout: 5_000 });
+      logger.debug('CHROMA_MCP', 'Lowered chroma-mcp tree scheduling priority', {
+        pids: pids.join(',')
+      });
+    } catch (error) {
+      logger.debug('CHROMA_MCP', 'renice failed (best-effort)', {
+        error: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }
+
   private static async collectDescendantPids(rootPid: number): Promise<number[]> {
     const seen = new Set<number>();
     const collected: number[] = [];
