@@ -1,7 +1,7 @@
 
 import path from 'path';
 import { homedir } from 'os';
-import { existsSync, writeFileSync, readFileSync, unlinkSync, mkdirSync, statSync, utimesSync, copyFileSync } from 'fs';
+import { existsSync, writeFileSync, readFileSync, unlinkSync, mkdirSync, statSync, utimesSync, copyFileSync, rmSync } from 'fs';
 import { execSync, spawnSync } from 'child_process';
 import { spawnHidden } from '../../shared/spawn.js';
 import { logger } from '../../utils/logger.js';
@@ -182,7 +182,91 @@ export function getPlatformTimeout(baseMs: number): number {
   return process.platform === 'win32' ? Math.round(baseMs * WINDOWS_MULTIPLIER) : baseMs;
 }
 
-const CWD_REMAP_MARKER_FILENAME = '.cwd-remap-applied-v1';
+export async function getChildProcesses(parentPid: number): Promise<number[]> {
+  if (process.platform !== 'win32') {
+    return [];
+  }
+
+  if (!Number.isInteger(parentPid) || parentPid <= 0) {
+    logger.warn('SYSTEM', 'Invalid parent PID for child process enumeration', { parentPid });
+    return [];
+  }
+
+  try {
+    const cmd = `powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process -Filter 'ParentProcessId=${parentPid}' | Select-Object -ExpandProperty ProcessId"`;
+    const stdout = execSync(cmd, {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      encoding: 'utf-8',
+      timeout: 30000,
+      windowsHide: true,
+    });
+    return stdout
+      .split('\n')
+      .map((line: string) => line.trim())
+      .filter((line: string) => line.length > 0 && /^\d+$/.test(line))
+      .map((pid: string) => parseInt(pid, 10))
+      .filter((pid: number) => pid > 0);
+  } catch (error: unknown) {
+    if (error instanceof Error) {
+      logger.error('SYSTEM', 'Failed to enumerate child processes', { parentPid }, error);
+    } else {
+      logger.error('SYSTEM', 'Failed to enumerate child processes', { parentPid }, new Error(String(error)));
+    }
+    return [];
+  }
+}
+
+export function parseElapsedTime(etime: string): number {
+  if (!etime || etime.trim() === '') return -1;
+
+  const cleaned = etime.trim();
+  let totalMinutes = 0;
+
+  const dayMatch = cleaned.match(/^(\d+)-(\d+):(\d+):(\d+)$/);
+  if (dayMatch) {
+    totalMinutes = parseInt(dayMatch[1], 10) * 24 * 60 +
+                   parseInt(dayMatch[2], 10) * 60 +
+                   parseInt(dayMatch[3], 10);
+    return totalMinutes;
+  }
+
+  const hourMatch = cleaned.match(/^(\d+):(\d+):(\d+)$/);
+  if (hourMatch) {
+    totalMinutes = parseInt(hourMatch[1], 10) * 60 + parseInt(hourMatch[2], 10);
+    return totalMinutes;
+  }
+
+  const minMatch = cleaned.match(/^(\d+):(\d+)$/);
+  if (minMatch) {
+    return parseInt(minMatch[1], 10);
+  }
+
+  return -1;
+}
+
+const CHROMA_MIGRATION_MARKER_FILENAME = '.chroma-cleaned-v10.3';
+
+export function runOneTimeChromaMigration(dataDirectory?: string): void {
+  const effectiveDataDir = dataDirectory ?? DATA_DIR;
+  const markerPath = path.join(effectiveDataDir, CHROMA_MIGRATION_MARKER_FILENAME);
+  const chromaDir = path.join(effectiveDataDir, 'chroma');
+
+  if (existsSync(markerPath)) {
+    logger.debug('SYSTEM', 'Chroma migration marker exists, skipping wipe');
+    return;
+  }
+
+  logger.warn('SYSTEM', 'Running one-time chroma data wipe (upgrade from pre-v10.3)', { chromaDir });
+
+  if (existsSync(chromaDir)) {
+    rmSync(chromaDir, { recursive: true, force: true });
+    logger.info('SYSTEM', 'Chroma data directory removed', { chromaDir });
+  }
+
+  mkdirSync(effectiveDataDir, { recursive: true });
+  writeFileSync(markerPath, new Date().toISOString());
+  logger.info('SYSTEM', 'Chroma migration marker written', { markerPath });
+}
 
 type CwdClassification =
   | { kind: 'main'; project: string }
@@ -224,35 +308,25 @@ function classifyCwdForRemap(cwd: string): CwdClassification {
 
 export function runOneTimeCwdRemap(dataDirectory?: string): void {
   const effectiveDataDir = dataDirectory ?? DATA_DIR;
-  const markerPath = path.join(effectiveDataDir, CWD_REMAP_MARKER_FILENAME);
   const dbPath = path.join(effectiveDataDir, 'claude-mem.db');
 
-  if (existsSync(markerPath)) {
-    logger.debug('SYSTEM', 'cwd-remap marker exists, skipping');
-    return;
-  }
-
   if (!existsSync(dbPath)) {
-    mkdirSync(effectiveDataDir, { recursive: true });
-    writeFileSync(markerPath, new Date().toISOString());
-    logger.debug('SYSTEM', 'No DB present, cwd-remap marker written without work', { dbPath });
+    logger.debug('SYSTEM', 'cwd-remap skipped (no DB yet)', { dbPath });
     return;
   }
-
-  logger.warn('SYSTEM', 'Running one-time cwd-based project remap', { dbPath });
 
   try {
-    executeCwdRemap(dbPath, effectiveDataDir, markerPath);
+    executeCwdRemap(dbPath, effectiveDataDir);
   } catch (err: unknown) {
     if (err instanceof Error) {
-      logger.error('SYSTEM', 'cwd-remap failed, marker not written (will retry on next startup)', {}, err);
+      logger.error('SYSTEM', 'cwd-remap failed', {}, err);
     } else {
-      logger.error('SYSTEM', 'cwd-remap failed, marker not written (will retry on next startup)', {}, new Error(String(err)));
+      logger.error('SYSTEM', 'cwd-remap failed', {}, new Error(String(err)));
     }
   }
 }
 
-function executeCwdRemap(dbPath: string, effectiveDataDir: string, markerPath: string): void {
+function executeCwdRemap(dbPath: string, effectiveDataDir: string): void {
   const { Database } = require('bun:sqlite') as typeof import('bun:sqlite');
 
   const probe = new Database(dbPath, { readonly: true });
@@ -262,15 +336,9 @@ function executeCwdRemap(dbPath: string, effectiveDataDir: string, markerPath: s
   probe.close();
 
   if (!hasPending) {
-    mkdirSync(effectiveDataDir, { recursive: true });
-    writeFileSync(markerPath, new Date().toISOString());
     logger.info('SYSTEM', 'pending_messages table not present, cwd-remap skipped');
     return;
   }
-
-  const backup = `${dbPath}.bak-cwd-remap-${Date.now()}`;
-  copyFileSync(dbPath, backup);
-  logger.info('SYSTEM', 'DB backed up before cwd-remap', { backup });
 
   const { applySqliteConnectionPragmas } = require('../sqlite/connection.js') as typeof import('../sqlite/connection.js');
   const db = new Database(dbPath);
@@ -309,6 +377,10 @@ function executeCwdRemap(dbPath: string, effectiveDataDir: string, markerPath: s
     if (targets.length === 0) {
       logger.info('SYSTEM', 'cwd-remap: no sessions need updating');
     } else {
+      const backup = `${dbPath}.bak-cwd-remap-${Date.now()}`;
+      copyFileSync(dbPath, backup);
+      logger.info('SYSTEM', 'DB backed up before cwd-remap', { backup });
+
       const updSession = db.prepare('UPDATE sdk_sessions      SET project = ? WHERE id = ?');
       const updObs     = db.prepare('UPDATE observations      SET project = ? WHERE memory_session_id = ?');
       const updSum     = db.prepare('UPDATE session_summaries SET project = ? WHERE memory_session_id = ?');
@@ -327,10 +399,6 @@ function executeCwdRemap(dbPath: string, effectiveDataDir: string, markerPath: s
 
       logger.info('SYSTEM', 'cwd-remap applied', { sessions: sessionN, observations: obsN, summaries: sumN, backup });
     }
-
-    mkdirSync(effectiveDataDir, { recursive: true });
-    writeFileSync(markerPath, new Date().toISOString());
-    logger.info('SYSTEM', 'cwd-remap marker written', { markerPath });
   } finally {
     db.close();
   }
