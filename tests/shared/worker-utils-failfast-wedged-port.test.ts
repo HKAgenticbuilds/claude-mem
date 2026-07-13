@@ -76,6 +76,8 @@ describe('ensureWorkerRunning — fail fast on an unhealthy occupied port', () =
   const originalPort = process.env.CLAUDE_MEM_WORKER_PORT;
   const originalHost = process.env.CLAUDE_MEM_WORKER_HOST;
   const originalScript = process.env.CLAUDE_MEM_WORKER_SCRIPT_PATH;
+  const originalHealthTimeout = process.env.CLAUDE_MEM_HEALTH_TIMEOUT_MS;
+  const originalReadinessTimeout = process.env.CLAUDE_MEM_HOOK_READINESS_TIMEOUT_MS;
 
   beforeEach(() => {
     spawnHiddenMock.mockClear();
@@ -97,6 +99,10 @@ describe('ensureWorkerRunning — fail fast on an unhealthy occupied port', () =
     else process.env.CLAUDE_MEM_WORKER_HOST = originalHost;
     if (originalScript === undefined) delete process.env.CLAUDE_MEM_WORKER_SCRIPT_PATH;
     else process.env.CLAUDE_MEM_WORKER_SCRIPT_PATH = originalScript;
+    if (originalHealthTimeout === undefined) delete process.env.CLAUDE_MEM_HEALTH_TIMEOUT_MS;
+    else process.env.CLAUDE_MEM_HEALTH_TIMEOUT_MS = originalHealthTimeout;
+    if (originalReadinessTimeout === undefined) delete process.env.CLAUDE_MEM_HOOK_READINESS_TIMEOUT_MS;
+    else process.env.CLAUDE_MEM_HOOK_READINESS_TIMEOUT_MS = originalReadinessTimeout;
     mock.restore();
   });
 
@@ -234,6 +240,70 @@ describe('ensureWorkerRunning — fail fast on an unhealthy occupied port', () =
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
+  });
+
+  it('re-probes a cached false after an occupied listener recovers', async () => {
+    const { server, port } = await listenOnEphemeralPort();
+    process.env.CLAUDE_MEM_WORKER_PORT = String(port);
+    process.env.CLAUDE_MEM_HEALTH_TIMEOUT_MS = '500';
+    process.env.CLAUDE_MEM_HOOK_READINESS_TIMEOUT_MS = '500';
+    let recovered = false;
+    let fetchCalls = 0;
+    global.fetch = mock((_url: string, init?: RequestInit) => {
+      fetchCalls++;
+      if (recovered) return Promise.resolve({ ok: true, status: 200 } as Response);
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('timed out', 'TimeoutError')), { once: true });
+      });
+    });
+
+    try {
+      const { ensureWorkerAliveOnce } = await importWorkerUtilsFresh();
+      expect(await ensureWorkerAliveOnce()).toBe(false);
+      const firstFetchCalls = fetchCalls;
+      const firstTcpProbes = isPortListeningMock.mock.calls.length;
+
+      recovered = true;
+      expect(await ensureWorkerAliveOnce()).toBe(true);
+      expect(fetchCalls).toBeGreaterThan(firstFetchCalls);
+      expect(isPortListeningMock.mock.calls.length).toBeGreaterThan(firstTcpProbes);
+      expect(spawnHiddenMock).not.toHaveBeenCalled();
+
+      const recoveredFetchCalls = fetchCalls;
+      const recoveredTcpProbes = isPortListeningMock.mock.calls.length;
+      expect(await ensureWorkerAliveOnce()).toBe(true);
+      expect(fetchCalls).toBe(recoveredFetchCalls);
+      expect(isPortListeningMock.mock.calls.length).toBe(recoveredTcpProbes);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it('keeps a cached false when the worker port remains free', async () => {
+    const { server, port } = await listenOnEphemeralPort();
+    process.env.CLAUDE_MEM_WORKER_PORT = String(port);
+    process.env.CLAUDE_MEM_HOOK_READINESS_TIMEOUT_MS = '500';
+    let fetchCalls = 0;
+    let tcpProbes = 0;
+    isPortListeningMock.mockImplementation(() => {
+      tcpProbes++;
+      return Promise.resolve(tcpProbes === 1);
+    });
+    global.fetch = mock(() => {
+      fetchCalls++;
+      return Promise.reject(new Error('health timeout'));
+    });
+
+    const { ensureWorkerAliveOnce } = await importWorkerUtilsFresh();
+    expect(await ensureWorkerAliveOnce()).toBe(false);
+    expect(spawnHiddenMock).not.toHaveBeenCalled();
+    const firstFetchCalls = fetchCalls;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+
+    expect(await ensureWorkerAliveOnce()).toBe(false);
+    expect(fetchCalls).toBe(firstFetchCalls);
+    expect(tcpProbes).toBe(2);
+    expect(spawnHiddenMock).not.toHaveBeenCalled();
   });
 
   it('still spawns once when health fails and the port is actually free', async () => {

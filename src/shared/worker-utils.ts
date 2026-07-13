@@ -584,7 +584,10 @@ export async function ensureWorkerRunning(): Promise<boolean> {
 let aliveCache: boolean | null = null;
 
 export async function ensureWorkerAliveOnce(): Promise<boolean> {
-  if (aliveCache !== null) return aliveCache;
+  if (aliveCache === true) return true;
+  if (aliveCache === false && !(await isPortListening(getWorkerPort(), getWorkerHost()))) {
+    return false;
+  }
   aliveCache = await ensureWorkerRunning();
   return aliveCache;
 }
