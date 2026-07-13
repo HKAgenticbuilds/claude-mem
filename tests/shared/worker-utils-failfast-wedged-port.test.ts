@@ -261,19 +261,15 @@ describe('ensureWorkerRunning — fail fast on an unhealthy occupied port', () =
       const { ensureWorkerAliveOnce } = await importWorkerUtilsFresh();
       expect(await ensureWorkerAliveOnce()).toBe(false);
       const firstFetchCalls = fetchCalls;
-      const firstTcpProbes = isPortListeningMock.mock.calls.length;
 
       recovered = true;
       expect(await ensureWorkerAliveOnce()).toBe(true);
       expect(fetchCalls).toBeGreaterThan(firstFetchCalls);
-      expect(isPortListeningMock.mock.calls.length).toBeGreaterThan(firstTcpProbes);
       expect(spawnHiddenMock).not.toHaveBeenCalled();
 
       const recoveredFetchCalls = fetchCalls;
-      const recoveredTcpProbes = isPortListeningMock.mock.calls.length;
       expect(await ensureWorkerAliveOnce()).toBe(true);
       expect(fetchCalls).toBe(recoveredFetchCalls);
-      expect(isPortListeningMock.mock.calls.length).toBe(recoveredTcpProbes);
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
@@ -281,29 +277,54 @@ describe('ensureWorkerRunning — fail fast on an unhealthy occupied port', () =
 
   it('keeps a cached false when the worker port remains free', async () => {
     const { server, port } = await listenOnEphemeralPort();
+    await new Promise<void>(resolve => server.close(() => resolve()));
     process.env.CLAUDE_MEM_WORKER_PORT = String(port);
-    process.env.CLAUDE_MEM_HOOK_READINESS_TIMEOUT_MS = '500';
-    let fetchCalls = 0;
-    let tcpProbes = 0;
-    isPortListeningMock.mockImplementation(() => {
-      tcpProbes++;
-      return Promise.resolve(tcpProbes === 1);
+    const fetchMock = mock(() => Promise.reject(new Error('health timeout')));
+    global.fetch = fetchMock;
+    spawnHiddenMock.mockImplementationOnce(() => {
+      throw new Error('spawn failed');
     });
-    global.fetch = mock(() => {
-      fetchCalls++;
-      return Promise.reject(new Error('health timeout'));
+
+    const { ensureWorkerAliveOnce } = await importWorkerUtilsFresh();
+    expect(await ensureWorkerAliveOnce()).toBe(false);
+    expect(spawnHiddenMock).toHaveBeenCalledTimes(1);
+    const firstFetchCalls = fetchMock.mock.calls.length;
+
+    expect(await ensureWorkerAliveOnce()).toBe(false);
+    expect(fetchMock.mock.calls.length).toBe(firstFetchCalls);
+    expect(spawnHiddenMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries lazy-spawn after an occupied-path false when the listener exits', async () => {
+    const { server, port } = await listenOnEphemeralPort();
+    process.env.CLAUDE_MEM_WORKER_PORT = String(port);
+    process.env.CLAUDE_MEM_HEALTH_TIMEOUT_MS = '500';
+    process.env.CLAUDE_MEM_HOOK_READINESS_TIMEOUT_MS = '500';
+    let released = false;
+    global.fetch = mock((_url: string, init?: RequestInit) => {
+      if (!released && spawnHiddenMock.mock.calls.length === 0) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('timed out', 'TimeoutError')), { once: true });
+        });
+      }
+      if (released && spawnHiddenMock.mock.calls.length === 0) {
+        return Promise.reject(new Error('health timeout'));
+      }
+      return Promise.resolve({ ok: true, status: 200 } as Response);
     });
 
     const { ensureWorkerAliveOnce } = await importWorkerUtilsFresh();
     expect(await ensureWorkerAliveOnce()).toBe(false);
     expect(spawnHiddenMock).not.toHaveBeenCalled();
-    const firstFetchCalls = fetchCalls;
+
+    released = true;
     await new Promise<void>(resolve => server.close(() => resolve()));
 
-    expect(await ensureWorkerAliveOnce()).toBe(false);
-    expect(fetchCalls).toBe(firstFetchCalls);
-    expect(tcpProbes).toBe(2);
-    expect(spawnHiddenMock).not.toHaveBeenCalled();
+    expect(await ensureWorkerAliveOnce()).toBe(true);
+    expect(spawnHiddenMock).toHaveBeenCalledTimes(1);
+
+    expect(await ensureWorkerAliveOnce()).toBe(true);
+    expect(spawnHiddenMock).toHaveBeenCalledTimes(1);
   });
 
   it('still spawns once when health fails and the port is actually free', async () => {

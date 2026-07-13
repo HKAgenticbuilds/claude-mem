@@ -390,7 +390,9 @@ async function inspectWorkerPort(): Promise<{
   return { healthOk: true, pidStatus };
 }
 
-export async function ensureWorkerRunning(): Promise<boolean> {
+type WorkerAvailabilityOutcome = 'available' | 'retryable-failure' | 'final-failure';
+
+async function ensureWorkerAvailability(): Promise<WorkerAvailabilityOutcome> {
   // Installed-plugin version captured when the alive branch runs, so every
   // post-readiness path below can run the one-shot amplifier check
   // (warnIfVersionStillMismatched). Stays null when no worker was alive
@@ -412,12 +414,12 @@ export async function ensureWorkerRunning(): Promise<boolean> {
       const ready = await waitForWorkerReadiness();
       if (!ready) {
         logger.warn('SYSTEM', 'Worker is healthy but not ready; skipping hook API call');
-        return false;
+        return 'retryable-failure';
       }
       if (expectedPluginVersion !== null) {
         await warnIfVersionStillMismatched(expectedPluginVersion);
       }
-      return true;
+      return 'available';
     }
 
     logger.info('SYSTEM', 'Worker version mismatch — recycling stale worker', {
@@ -450,12 +452,12 @@ export async function ensureWorkerRunning(): Promise<boolean> {
         const ready = await waitForWorkerReadiness();
         if (!ready) {
           logger.warn('SYSTEM', 'Recycled worker appeared but did not become ready; skipping hook API call');
-          return false;
+          return 'retryable-failure';
         }
         if (expectedPluginVersion !== null) {
           await warnIfVersionStillMismatched(expectedPluginVersion);
         }
-        return true;
+        return 'available';
       }
       logger.warn('SYSTEM', 'No successor worker appeared after recycle; falling through to lazy-spawn', {
         pluginVersion,
@@ -468,13 +470,13 @@ export async function ensureWorkerRunning(): Promise<boolean> {
     if (occupiedPortLockHeld) {
       releaseSpawnLock();
       if (await waitForWorkerReadiness(OCCUPIED_PORT_RECOVERY_GRACE_MS)) {
-        return true;
+        return 'available';
       }
       logger.warn('SYSTEM', 'Worker port is occupied by an unhealthy listener; skipping lazy-spawn', {
         host: getWorkerHost(),
         port: getWorkerPort(),
       });
-      return false;
+      return 'retryable-failure';
     } else {
       let delayMs = 500;
       for (let attempt = 1; attempt <= 6; attempt++) {
@@ -485,9 +487,9 @@ export async function ensureWorkerRunning(): Promise<boolean> {
           const ready = await waitForWorkerReadiness();
           if (!ready) {
             logger.warn('SYSTEM', 'Occupied worker port recovered liveness under another launcher but never became ready');
-            return false;
+            return 'retryable-failure';
           }
-          return true;
+          return 'available';
         }
         if (attempt < 6) {
           await new Promise<void>(resolve => setTimeout(resolve, delayMs));
@@ -500,7 +502,7 @@ export async function ensureWorkerRunning(): Promise<boolean> {
           host: getWorkerHost(),
           port: getWorkerPort(),
         });
-        return false;
+        return 'retryable-failure';
       }
     }
   }
@@ -510,11 +512,11 @@ export async function ensureWorkerRunning(): Promise<boolean> {
 
   if (!runtimePath) {
     logger.warn('SYSTEM', 'Cannot lazy-spawn worker: Bun runtime not found on PATH');
-    return false;
+    return 'final-failure';
   }
   if (!scriptPath) {
     logger.warn('SYSTEM', 'Cannot lazy-spawn worker: worker-service.cjs not found in plugin/scripts');
-    return false;
+    return 'final-failure';
   }
 
   // Spawn gate (worker-spawn-gate.ts): only ONE gated launcher — hook, MCP
@@ -545,7 +547,7 @@ export async function ensureWorkerRunning(): Promise<boolean> {
             runtimePath, scriptPath, error: String(error),
           });
         }
-        return false;
+        return 'final-failure';
       }
     } else {
       logger.info('SYSTEM', 'Another launcher holds the spawn lock — skipping lazy-spawn and waiting for its worker');
@@ -563,7 +565,7 @@ export async function ensureWorkerRunning(): Promise<boolean> {
       logger.warn('SYSTEM', spawnLockHeld
         ? 'Worker port did not open after lazy-spawn within the cold-boot wait (~15s)'
         : 'Spawn-lock holder\'s worker port did not open within the cold-boot wait (~15s)');
-      return false;
+      return 'final-failure';
     }
   } finally {
     if (spawnLockHeld) releaseSpawnLock();
@@ -571,25 +573,27 @@ export async function ensureWorkerRunning(): Promise<boolean> {
   const ready = await waitForWorkerReadiness();
   if (!ready) {
     logger.warn('SYSTEM', 'Worker lazy-spawned but did not become ready before hook readiness timeout');
-    return false;
+    return 'final-failure';
   }
   // Amplifier guard: even if the worker that won the port is still stale,
   // never recycle a second time in the same hook invocation.
   if (expectedPluginVersion !== null) {
     await warnIfVersionStillMismatched(expectedPluginVersion);
   }
-  return true;
+  return 'available';
 }
 
-let aliveCache: boolean | null = null;
+export async function ensureWorkerRunning(): Promise<boolean> {
+  return (await ensureWorkerAvailability()) === 'available';
+}
+
+let aliveCache: WorkerAvailabilityOutcome | null = null;
 
 export async function ensureWorkerAliveOnce(): Promise<boolean> {
-  if (aliveCache === true) return true;
-  if (aliveCache === false && !(await isPortListening(getWorkerPort(), getWorkerHost()))) {
-    return false;
-  }
-  aliveCache = await ensureWorkerRunning();
-  return aliveCache;
+  if (aliveCache === 'available') return true;
+  if (aliveCache === 'final-failure') return false;
+  aliveCache = await ensureWorkerAvailability();
+  return aliveCache === 'available';
 }
 
 interface HookFailureState {
