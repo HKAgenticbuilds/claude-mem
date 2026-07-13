@@ -156,7 +156,6 @@ async function verifyShellTemplateCanonical() {
   const moduleSource = bundled.outputFiles[0].text;
   const dataUrl = 'data:text/javascript;base64,' + Buffer.from(moduleSource).toString('base64');
   const { buildShellCommand, buildCodexWindowsCommand } = await import(dataUrl);
-
   const manifest = shellTemplateManifest(buildShellCommand, buildCodexWindowsCommand);
 
   for (const [filePath, spec] of Object.entries(manifest)) {
