@@ -6,7 +6,8 @@ import {
   waitForPortFree,
   getInstalledPluginVersion,
   getRunningWorkerVersion,
-  checkVersionMatch
+  checkVersionMatch,
+  isPortListening
 } from '../../src/services/infrastructure/index.js';
 
 describe('HealthMonitor', () => {
@@ -25,6 +26,21 @@ describe('HealthMonitor', () => {
   describe('isPortInUse', () => {
 
     it('should return true for occupied port (EADDRINUSE)', async () => {
+      if (process.platform === 'win32') {
+        const fetchMock = mock(() => Promise.resolve({
+          ok: true,
+          status: 200,
+          text: () => Promise.resolve('')
+        } as unknown as Response));
+        global.fetch = fetchMock;
+
+        const result = await isPortInUse(37777);
+
+        expect(result).toBe(true);
+        expect(fetchMock.mock.calls[0][0]).toBe('http://127.0.0.1:37777/api/health');
+        return;
+      }
+
       const createServerMock = mock(() => ({
         once: mock((event: string, cb: Function) => {
           if (event === 'error') {
@@ -45,6 +61,17 @@ describe('HealthMonitor', () => {
     });
 
     it('should return false for free port (listening succeeds)', async () => {
+      if (process.platform === 'win32') {
+        const fetchMock = mock(() => Promise.reject(new Error('ECONNREFUSED')));
+        global.fetch = fetchMock;
+
+        const result = await isPortInUse(39999);
+
+        expect(result).toBe(false);
+        expect(fetchMock.mock.calls[0][0]).toBe('http://127.0.0.1:39999/api/health');
+        return;
+      }
+
       const closeMock = mock((cb: Function) => cb());
       const createServerMock = mock(() => ({
         once: mock((event: string, cb: Function) => {
@@ -69,6 +96,18 @@ describe('HealthMonitor', () => {
 
     it('should honor configured worker host when probing port occupancy', async () => {
       process.env.CLAUDE_MEM_WORKER_HOST = '127.0.0.2';
+
+      if (process.platform === 'win32') {
+        const fetchMock = mock(() => Promise.reject(new Error('ECONNREFUSED')));
+        global.fetch = fetchMock;
+
+        const result = await isPortInUse(37777);
+
+        expect(result).toBe(false);
+        expect(fetchMock.mock.calls[0][0]).toBe('http://127.0.0.2:37777/api/health');
+        return;
+      }
+
       const closeMock = mock((cb: Function) => cb());
       const listenMock = mock(() => {});
       const createServerMock = mock(() => ({
@@ -92,6 +131,15 @@ describe('HealthMonitor', () => {
     });
 
     it('should return false for other socket errors', async () => {
+      if (process.platform === 'win32') {
+        global.fetch = mock(() => Promise.reject(new Error('socket error')));
+
+        const result = await isPortInUse(37777);
+
+        expect(result).toBe(false);
+        return;
+      }
+
       const createServerMock = mock(() => ({
         once: mock((event: string, cb: Function) => {
           if (event === 'error') {
@@ -107,6 +155,56 @@ describe('HealthMonitor', () => {
 
       expect(result).toBe(false);
       
+      spy.mockRestore();
+    });
+  });
+
+  describe('isPortListening', () => {
+    it('returns true for a live TCP listener', async () => {
+      const server = net.createServer();
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+      const port = (server.address() as net.AddressInfo).port;
+
+      try {
+        expect(await isPortListening(port, '127.0.0.1')).toBe(true);
+      } finally {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
+    });
+
+    it('returns false for a closed port', async () => {
+      const server = net.createServer();
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+      const port = (server.address() as net.AddressInfo).port;
+      await new Promise<void>(resolve => server.close(() => resolve()));
+
+      expect(await isPortListening(port, '127.0.0.1', 100)).toBe(false);
+    });
+
+    it('returns false when the probe socket times out', async () => {
+      const destroyMock = mock(() => {});
+      const onceMock = mock(() => {});
+      const timeoutMock = mock((_timeoutMs: number, cb: Function) => cb());
+      const spy = spyOn(net, 'createConnection').mockImplementation(() => ({
+        once: onceMock,
+        setTimeout: timeoutMock,
+        destroy: destroyMock,
+      } as any));
+
+      expect(await isPortListening(37777, '127.0.0.1', 100)).toBe(false);
+      expect(timeoutMock).toHaveBeenCalledWith(100, expect.any(Function));
+      expect(destroyMock).toHaveBeenCalled();
+
+      spy.mockRestore();
+    });
+
+    it('returns false when socket setup throws synchronously', async () => {
+      const spy = spyOn(net, 'createConnection').mockImplementation(() => {
+        throw new RangeError('ERR_SOCKET_BAD_PORT');
+      });
+
+      expect(await isPortListening(Number.NaN, '127.0.0.1')).toBe(false);
+
       spy.mockRestore();
     });
   });
@@ -274,6 +372,18 @@ describe('HealthMonitor', () => {
 
   describe('waitForPortFree', () => {
     it('should return true immediately when port is already free', async () => {
+      if (process.platform === 'win32') {
+        global.fetch = mock(() => Promise.reject(new Error('ECONNREFUSED')));
+
+        const start = Date.now();
+        const result = await waitForPortFree(39999, 5000);
+        const elapsed = Date.now() - start;
+
+        expect(result).toBe(true);
+        expect(elapsed).toBeLessThan(1000);
+        return;
+      }
+
       const createServerMock = mock(() => ({
         once: mock((event: string, cb: Function) => {
           if (event === 'listening') setTimeout(() => cb(), 0);
@@ -293,6 +403,23 @@ describe('HealthMonitor', () => {
     });
 
     it('should timeout when port remains occupied', async () => {
+      if (process.platform === 'win32') {
+        global.fetch = mock(() => Promise.resolve({
+          ok: true,
+          status: 200,
+          text: () => Promise.resolve('')
+        } as unknown as Response));
+
+        const start = Date.now();
+        const result = await waitForPortFree(37777, 1500);
+        const elapsed = Date.now() - start;
+
+        expect(result).toBe(false);
+        expect(elapsed).toBeGreaterThanOrEqual(1400);
+        expect(elapsed).toBeLessThan(2500);
+        return;
+      }
+
       const createServerMock = mock(() => ({
         once: mock((event: string, cb: Function) => {
           if (event === 'error') setTimeout(() => cb({ code: 'EADDRINUSE' }), 0);
@@ -312,6 +439,27 @@ describe('HealthMonitor', () => {
     });
 
     it('should succeed when port becomes free', async () => {
+      if (process.platform === 'win32') {
+        let callCount = 0;
+        global.fetch = mock(() => {
+          callCount++;
+          if (callCount < 3) {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              text: () => Promise.resolve('')
+            } as unknown as Response);
+          }
+          return Promise.reject(new Error('ECONNREFUSED'));
+        });
+
+        const result = await waitForPortFree(37777, 5000);
+
+        expect(result).toBe(true);
+        expect(callCount).toBeGreaterThanOrEqual(3);
+        return;
+      }
+
       let callCount = 0;
       const spy = spyOn(net, 'createServer').mockImplementation(() => ({
         once: mock((event: string, cb: Function) => {
@@ -334,6 +482,15 @@ describe('HealthMonitor', () => {
     });
 
     it('should use default timeout when not specified', async () => {
+      if (process.platform === 'win32') {
+        global.fetch = mock(() => Promise.reject(new Error('ECONNREFUSED')));
+
+        const result = await waitForPortFree(39999);
+
+        expect(result).toBe(true);
+        return;
+      }
+
       const createServerMock = mock(() => ({
         once: mock((event: string, cb: Function) => {
           if (event === 'listening') setTimeout(() => cb(), 0);

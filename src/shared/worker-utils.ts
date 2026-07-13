@@ -6,10 +6,10 @@ import { HOOK_TIMEOUTS, getTimeout } from "./hook-constants.js";
 import { SettingsDefaultsManager, type SettingsDefaults } from "./SettingsDefaultsManager.js";
 import { MARKETPLACE_ROOT, DATA_DIR } from "./paths.js";
 import { loadFromFileOnce } from "./hook-settings.js";
-import { validateWorkerPidFile } from "../supervisor/index.js";
+import { validateWorkerPidFile, type ValidateWorkerPidStatus } from "../supervisor/index.js";
 import { emitBlockingError } from "./hook-io.js";
 import { captureCliEvent } from "../services/telemetry/cli-telemetry.js";
-import { checkVersionMatch } from "../services/infrastructure/index.js";
+import { checkVersionMatch, isPortListening } from "../services/infrastructure/index.js";
 // Imported from ProcessManager.js directly (not the infrastructure barrel):
 // tests mock the barrel module wholesale, and the resolver must stay real.
 // ProcessManager imports nothing from worker-utils, so no cycle.
@@ -45,6 +45,8 @@ const HOOK_READINESS_TIMEOUT_MS = readTimeoutEnv(
   getTimeout(HOOK_TIMEOUTS.HOOK_READINESS_WAIT),
   { min: 0, max: 300000 }
 );
+
+const OCCUPIED_PORT_RECOVERY_GRACE_MS = Math.min(HEALTH_CHECK_TIMEOUT_MS, 1500);
 
 const API_REQUEST_TIMEOUT_BOUNDS = { min: 500, max: 300000 } as const;
 
@@ -204,8 +206,8 @@ async function isWorkerHealthy(): Promise<boolean> {
   return response.ok;
 }
 
-async function isWorkerReady(): Promise<boolean> {
-  const response = await workerHttpRequest('/api/readiness', { timeoutMs: HEALTH_CHECK_TIMEOUT_MS });
+async function isWorkerReady(timeoutMs: number = HEALTH_CHECK_TIMEOUT_MS): Promise<boolean> {
+  const response = await workerHttpRequest('/api/readiness', { timeoutMs });
   return response.ok;
 }
 
@@ -286,17 +288,19 @@ async function waitForWorkerReadiness(timeoutMs: number = HOOK_READINESS_TIMEOUT
 
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
+    const remainingMs = timeoutMs - (Date.now() - start);
+    if (remainingMs <= 0) break;
     try {
-      if (await isWorkerReady()) return true;
+      if (await isWorkerReady(Math.min(HEALTH_CHECK_TIMEOUT_MS, remainingMs))) return true;
     } catch (error: unknown) {
       logger.debug('SYSTEM', 'Worker readiness check threw', {
         error: error instanceof Error ? error.message : String(error),
       });
     }
 
-    const remainingMs = timeoutMs - (Date.now() - start);
-    if (remainingMs <= 0) break;
-    await new Promise<void>(resolve => setTimeout(resolve, Math.min(250, remainingMs)));
+    const nextRemainingMs = timeoutMs - (Date.now() - start);
+    if (nextRemainingMs <= 0) break;
+    await new Promise<void>(resolve => setTimeout(resolve, Math.min(250, nextRemainingMs)));
   }
   return false;
 }
@@ -360,6 +364,17 @@ async function warnIfVersionStillMismatched(expectedPluginVersion: string): Prom
 }
 
 async function isWorkerPortAlive(): Promise<boolean> {
+  const { healthOk, pidStatus } = await inspectWorkerPort();
+  if (!healthOk) return false;
+  if (pidStatus === 'missing') return true;
+  if (pidStatus === 'alive') return true;
+  return false;
+}
+
+async function inspectWorkerPort(): Promise<{
+  healthOk: boolean;
+  pidStatus: ValidateWorkerPidStatus | null;
+}> {
   let healthy: boolean;
   try {
     healthy = await isWorkerHealthy();
@@ -367,17 +382,17 @@ async function isWorkerPortAlive(): Promise<boolean> {
     logger.debug('SYSTEM', 'Worker health check threw', {
       error: error instanceof Error ? error.message : String(error),
     });
-    return false;
+    return { healthOk: false, pidStatus: null };
   }
-  if (!healthy) return false;
+  if (!healthy) return { healthOk: false, pidStatus: null };
 
   const pidStatus = validateWorkerPidFile({ logAlive: false });
-  if (pidStatus === 'missing') return true;
-  if (pidStatus === 'alive') return true;
-  return false;
+  return { healthOk: true, pidStatus };
 }
 
-export async function ensureWorkerRunning(): Promise<boolean> {
+type WorkerAvailabilityOutcome = 'available' | 'retryable-failure' | 'final-failure';
+
+async function ensureWorkerAvailability(): Promise<WorkerAvailabilityOutcome> {
   // Installed-plugin version captured when the alive branch runs, so every
   // post-readiness path below can run the one-shot amplifier check
   // (warnIfVersionStillMismatched). Stays null when no worker was alive
@@ -385,7 +400,8 @@ export async function ensureWorkerRunning(): Promise<boolean> {
   // or when the plugin version is unreadable ('unknown').
   let expectedPluginVersion: string | null = null;
 
-  if (await isWorkerPortAlive()) {
+  const workerPort = await inspectWorkerPort();
+  if (workerPort.healthOk && (workerPort.pidStatus === 'missing' || workerPort.pidStatus === 'alive')) {
     // A worker is already alive. If it is a DIFFERENT version than the
     // installed plugin (e.g. the user upgraded but the previous worker is
     // still squatting the port), recycle it so the current version takes
@@ -398,12 +414,12 @@ export async function ensureWorkerRunning(): Promise<boolean> {
       const ready = await waitForWorkerReadiness();
       if (!ready) {
         logger.warn('SYSTEM', 'Worker is healthy but not ready; skipping hook API call');
-        return false;
+        return 'retryable-failure';
       }
       if (expectedPluginVersion !== null) {
         await warnIfVersionStillMismatched(expectedPluginVersion);
       }
-      return true;
+      return 'available';
     }
 
     logger.info('SYSTEM', 'Worker version mismatch — recycling stale worker', {
@@ -436,12 +452,12 @@ export async function ensureWorkerRunning(): Promise<boolean> {
         const ready = await waitForWorkerReadiness();
         if (!ready) {
           logger.warn('SYSTEM', 'Recycled worker appeared but did not become ready; skipping hook API call');
-          return false;
+          return 'retryable-failure';
         }
         if (expectedPluginVersion !== null) {
           await warnIfVersionStillMismatched(expectedPluginVersion);
         }
-        return true;
+        return 'available';
       }
       logger.warn('SYSTEM', 'No successor worker appeared after recycle; falling through to lazy-spawn', {
         pluginVersion,
@@ -449,6 +465,46 @@ export async function ensureWorkerRunning(): Promise<boolean> {
       });
     }
     // Fall through to (re)spawn + readiness wait below.
+  } else if (!workerPort.healthOk && await isPortListening(getWorkerPort(), getWorkerHost())) {
+    const occupiedPortLockHeld = acquireSpawnLock();
+    if (occupiedPortLockHeld) {
+      releaseSpawnLock();
+      if (await waitForWorkerReadiness(OCCUPIED_PORT_RECOVERY_GRACE_MS)) {
+        return 'available';
+      }
+      logger.warn('SYSTEM', 'Worker port is occupied by an unhealthy listener; skipping lazy-spawn', {
+        host: getWorkerHost(),
+        port: getWorkerPort(),
+      });
+      return 'retryable-failure';
+    } else {
+      let delayMs = 500;
+      for (let attempt = 1; attempt <= 6; attempt++) {
+        if (!(await isPortListening(getWorkerPort(), getWorkerHost()))) {
+          break;
+        }
+        if (await isWorkerPortAlive()) {
+          const ready = await waitForWorkerReadiness();
+          if (!ready) {
+            logger.warn('SYSTEM', 'Occupied worker port recovered liveness under another launcher but never became ready');
+            return 'retryable-failure';
+          }
+          return 'available';
+        }
+        if (attempt < 6) {
+          await new Promise<void>(resolve => setTimeout(resolve, delayMs));
+          delayMs *= 2;
+        }
+      }
+
+      if (await isPortListening(getWorkerPort(), getWorkerHost())) {
+        logger.warn('SYSTEM', 'Occupied worker port never became healthy while another launcher held the spawn lock; skipping lazy-spawn', {
+          host: getWorkerHost(),
+          port: getWorkerPort(),
+        });
+        return 'retryable-failure';
+      }
+    }
   }
 
   const runtimePath = resolveWorkerRuntimePath();
@@ -456,11 +512,11 @@ export async function ensureWorkerRunning(): Promise<boolean> {
 
   if (!runtimePath) {
     logger.warn('SYSTEM', 'Cannot lazy-spawn worker: Bun runtime not found on PATH');
-    return false;
+    return 'final-failure';
   }
   if (!scriptPath) {
     logger.warn('SYSTEM', 'Cannot lazy-spawn worker: worker-service.cjs not found in plugin/scripts');
-    return false;
+    return 'final-failure';
   }
 
   // Spawn gate (worker-spawn-gate.ts): only ONE gated launcher — hook, MCP
@@ -491,7 +547,7 @@ export async function ensureWorkerRunning(): Promise<boolean> {
             runtimePath, scriptPath, error: String(error),
           });
         }
-        return false;
+        return 'final-failure';
       }
     } else {
       logger.info('SYSTEM', 'Another launcher holds the spawn lock — skipping lazy-spawn and waiting for its worker');
@@ -509,7 +565,7 @@ export async function ensureWorkerRunning(): Promise<boolean> {
       logger.warn('SYSTEM', spawnLockHeld
         ? 'Worker port did not open after lazy-spawn within the cold-boot wait (~15s)'
         : 'Spawn-lock holder\'s worker port did not open within the cold-boot wait (~15s)');
-      return false;
+      return spawnLockHeld ? 'final-failure' : 'retryable-failure';
     }
   } finally {
     if (spawnLockHeld) releaseSpawnLock();
@@ -517,22 +573,27 @@ export async function ensureWorkerRunning(): Promise<boolean> {
   const ready = await waitForWorkerReadiness();
   if (!ready) {
     logger.warn('SYSTEM', 'Worker lazy-spawned but did not become ready before hook readiness timeout');
-    return false;
+    return 'final-failure';
   }
   // Amplifier guard: even if the worker that won the port is still stale,
   // never recycle a second time in the same hook invocation.
   if (expectedPluginVersion !== null) {
     await warnIfVersionStillMismatched(expectedPluginVersion);
   }
-  return true;
+  return 'available';
 }
 
-let aliveCache: boolean | null = null;
+export async function ensureWorkerRunning(): Promise<boolean> {
+  return (await ensureWorkerAvailability()) === 'available';
+}
+
+let aliveCache: WorkerAvailabilityOutcome | null = null;
 
 export async function ensureWorkerAliveOnce(): Promise<boolean> {
-  if (aliveCache !== null) return aliveCache;
-  aliveCache = await ensureWorkerRunning();
-  return aliveCache;
+  if (aliveCache === 'available') return true;
+  if (aliveCache === 'final-failure') return false;
+  aliveCache = await ensureWorkerAvailability();
+  return aliveCache === 'available';
 }
 
 interface HookFailureState {
