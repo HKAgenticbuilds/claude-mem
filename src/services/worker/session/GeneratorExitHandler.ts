@@ -3,10 +3,12 @@ import type { SessionManager } from '../SessionManager.js';
 import type { SessionCompletionHandler } from './SessionCompletionHandler.js';
 import { logger } from '../../../utils/logger.js';
 import { getSdkProcessForSession, ensureSdkProcessExit } from '../../../supervisor/process-registry.js';
+import { SESSION_IDLE_TIMEOUT_MS } from '../SessionMessageBuffer.js';
 
 export interface GeneratorExitDependencies {
   sessionManager: SessionManager;
   completionHandler: SessionCompletionHandler;
+  bufferedWorkRetentionMs?: number;
 }
 
 /**
@@ -17,13 +19,16 @@ export interface GeneratorExitDependencies {
  * are different: claimed work has already been reset to pending, so leave the
  * session and in-RAM buffer alive for a later generator start.
  *
- * For non-quota exits we do NOT respawn on remaining buffered work: the old
- * respawn-on-pending loop, driven by the durable pending_messages queue, was the
- * retry storm. Buffered work lives only in RAM now; anything still buffered is
- * dropped here and recovered, if needed, by replaying the Claude Code
- * transcript. Continuation of a session that is still live happens naturally —
- * the next observation ingest calls ensureGeneratorRunning, which starts a
- * fresh generator that drains whatever is buffered.
+ * Any exit that leaves buffered work behind (quota, exec timeout, spawn
+ * failure, idle race) preserves the session and its in-RAM buffer instead of
+ * finalizing: buffered work lives only in RAM, so finalize → dispose would
+ * silently delete it. We still do NOT respawn here — the old respawn-on-pending
+ * loop was the retry storm. Continuation happens naturally: the next
+ * observation ingest (or /api/sessions/init) calls ensureGeneratorRunning,
+ * which starts a fresh generator that drains whatever is buffered. Only a
+ * clean exit with an empty buffer finalizes and removes the session. Retained
+ * non-quota work gets one normal idle window to resume, then finalizes so an
+ * abandoned failure cannot keep the session and buffer alive indefinitely.
  */
 export async function handleGeneratorExit(
   session: ActiveSession,
@@ -49,10 +54,48 @@ export async function handleGeneratorExit(
     return;
   }
 
+  // Claimed-but-unconfirmed messages count as buffered work too.
+  await sessionManager.resetProcessingToPending(sessionDbId);
+  const pendingCount = sessionManager.getMessageBuffer().getPendingCount(sessionDbId);
+  if (pendingCount > 0) {
+    logger.warn('SESSION', 'Generator exited with buffered work; preserving session (finalize would dispose it)', {
+      sessionId: sessionDbId,
+      reason,
+      pendingCount,
+    });
+
+    if (session.retainedWorkCleanupTimer) {
+      clearTimeout(session.retainedWorkCleanupTimer);
+    }
+    session.retainedWorkCleanupTimer = setTimeout(() => {
+      session.retainedWorkCleanupTimer = undefined;
+      if (sessionManager.getSession(sessionDbId) !== session || session.generatorPromise) {
+        return;
+      }
+
+      logger.warn('SESSION', 'Buffered-work retention window expired; finalizing abandoned session', {
+        sessionId: sessionDbId,
+        pendingCount: sessionManager.getMessageBuffer().getPendingCount(sessionDbId),
+      });
+      try {
+        completionHandler.finalizeSession(sessionDbId);
+      } catch (e) {
+        const normalized = e instanceof Error ? e : new Error(String(e));
+        logger.error('SESSION', 'Deferred finalization failed; forcing in-memory session removal', {
+          sessionId: sessionDbId,
+        }, normalized);
+      } finally {
+        sessionManager.removeSessionImmediate(sessionDbId);
+      }
+    }, deps.bufferedWorkRetentionMs ?? SESSION_IDLE_TIMEOUT_MS);
+    session.retainedWorkCleanupTimer.unref?.();
+    return;
+  }
+
   logger.info('SESSION', 'Generator exited — finalizing session', { sessionId: sessionDbId, reason });
 
   try {
-    await completionHandler.finalizeSession(sessionDbId);
+    completionHandler.finalizeSession(sessionDbId);
   } catch (e) {
     const normalized = e instanceof Error ? e : new Error(String(e));
     logger.error('SESSION', 'Finalization failed; forcing in-memory session removal', {
