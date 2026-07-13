@@ -327,6 +327,37 @@ describe('ensureWorkerRunning — fail fast on an unhealthy occupied port', () =
     expect(spawnHiddenMock).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps a released-port lock-loser failure retryable when the other launcher never opens the port', async () => {
+    const { server, port } = await listenOnEphemeralPort();
+    process.env.CLAUDE_MEM_WORKER_PORT = String(port);
+    process.env.CLAUDE_MEM_HEALTH_TIMEOUT_MS = '500';
+    process.env.CLAUDE_MEM_HOOK_READINESS_TIMEOUT_MS = '500';
+    let lockCalls = 0;
+    acquireSpawnLockMock.mockImplementation(() => {
+      lockCalls++;
+      return lockCalls !== 2;
+    });
+    global.fetch = mock(() => {
+      if (spawnHiddenMock.mock.calls.length === 0) return Promise.reject(new Error('health timeout'));
+      return Promise.resolve({ ok: true, status: 200 } as Response);
+    });
+
+    const { ensureWorkerAliveOnce } = await importWorkerUtilsFresh();
+    expect(await ensureWorkerAliveOnce()).toBe(false);
+    expect(spawnHiddenMock).not.toHaveBeenCalled();
+
+    await new Promise<void>(resolve => server.close(() => resolve()));
+
+    expect(await ensureWorkerAliveOnce()).toBe(false);
+    expect(spawnHiddenMock).not.toHaveBeenCalled();
+
+    expect(await ensureWorkerAliveOnce()).toBe(true);
+    expect(spawnHiddenMock).toHaveBeenCalledTimes(1);
+
+    expect(await ensureWorkerAliveOnce()).toBe(true);
+    expect(spawnHiddenMock).toHaveBeenCalledTimes(1);
+  }, 20000);
+
   it('still spawns once when health fails and the port is actually free', async () => {
     const { server, port } = await listenOnEphemeralPort();
     await new Promise<void>(resolve => server.close(() => resolve()));

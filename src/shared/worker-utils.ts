@@ -565,7 +565,7 @@ async function ensureWorkerAvailability(): Promise<WorkerAvailabilityOutcome> {
       logger.warn('SYSTEM', spawnLockHeld
         ? 'Worker port did not open after lazy-spawn within the cold-boot wait (~15s)'
         : 'Spawn-lock holder\'s worker port did not open within the cold-boot wait (~15s)');
-      return 'final-failure';
+      return spawnLockHeld ? 'final-failure' : 'retryable-failure';
     }
   } finally {
     if (spawnLockHeld) releaseSpawnLock();
