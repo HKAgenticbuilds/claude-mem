@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'bun:test';
-import { readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'fs';
+import { readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, chmodSync } from 'fs';
 import { tmpdir } from 'os';
 import { spawnSync } from 'child_process';
 import path from 'path';
@@ -324,6 +324,132 @@ const claudeHook = (tail: string[], extra: Record<string, unknown> = {}) => buil
   host: 'claude-code', requireFile: 'bun-runner.js', requireFileSecondary: 'worker-service.cjs',
   trailingCommand: ccTrailing(...tail), notFoundMessage: 'claude-mem: plugin scripts not found', ...extra,
 });
+
+function resolveBashPath(): string {
+  const result = spawnSync('where.exe', ['bash'], { encoding: 'utf8' });
+  const match = (result.stdout ?? '')
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .find(line => line.length > 0);
+  return match || 'bash';
+}
+
+const bashPath = resolveBashPath();
+const bashPathForShell = (value: string) => value.replace(/^([A-Za-z]):[\\/]/, (_, drive) => `/${drive.toLowerCase()}/`).replaceAll('\\', '/');
+
+function createPathProbeFixture(options: { loginPath?: boolean; inheritedNodeUsable?: boolean; inheritedBun?: boolean } = {}) {
+  const { loginPath = false, inheritedNodeUsable = true, inheritedBun = true } = options;
+  const root = mkdtempSync(path.join(tmpdir(), 'claude-mem-3186-'));
+  const inheritedBin = path.join(root, 'inherited-bin');
+  const loginBin = path.join(root, 'login-bin');
+  const pluginScripts = path.join(root, 'plugin', 'scripts');
+  const sentinelLog = path.join(root, 'sentinel.log');
+  const nodeLog = path.join(root, 'node.log');
+  const bunLog = path.join(root, 'bun.log');
+  mkdirSync(inheritedBin);
+  mkdirSync(loginBin);
+  mkdirSync(pluginScripts, { recursive: true });
+  writeFileSync(path.join(pluginScripts, 'bun-runner.js'), '');
+  writeFileSync(path.join(pluginScripts, 'worker-service.cjs'), '');
+  const nodeScript = `#!/bin/sh\nif [ "$1" = "-e" ]; then [ "${inheritedNodeUsable}" = "true" ] && exit 0 || exit 97; fi\nprintf '%s\\n' fake-node >> '${bashPathForShell(nodeLog)}'\nprintf 'fake-node\\n'\n`;
+  writeFileSync(path.join(inheritedBin, 'node'), nodeScript);
+  chmodSync(path.join(inheritedBin, 'node'), 0o755);
+  if (inheritedBun) {
+    writeFileSync(path.join(inheritedBin, 'bun'), `#!/bin/sh\nprintf '%s\\n' inherited-bun >> '${bashPathForShell(bunLog)}'\nprintf '1.0.0\\n'\n`);
+    chmodSync(path.join(inheritedBin, 'bun'), 0o755);
+  } else {
+    writeFileSync(path.join(inheritedBin, 'bun'), '#!/bin/sh\nexit 97\n');
+    chmodSync(path.join(inheritedBin, 'bun'), 0o755);
+  }
+  writeFileSync(path.join(inheritedBin, 'ls'), '#!/bin/sh\nexec /usr/bin/ls "$@"\n');
+  chmodSync(path.join(inheritedBin, 'ls'), 0o755);
+  const sentinelScript = `#!/bin/sh\nprintf '%s\\n' sentinel >> '${bashPathForShell(sentinelLog)}'\n${loginPath ? `printf '%s\\n' '${bashPathForShell(loginBin)}:/usr/bin'` : "printf '%s\\n' \"$PATH\""}\n`;
+  const sentinelPath = path.join(root, 'sentinel-shell');
+  writeFileSync(sentinelPath, sentinelScript);
+  chmodSync(sentinelPath, 0o755);
+  const env = {
+    ...process.env,
+    PATH: `${bashPathForShell(inheritedBin)}:/usr/bin`,
+    CLAUDE_PLUGIN_ROOT: bashPathForShell(path.join(root, 'plugin')),
+    SHELL: bashPathForShell(sentinelPath),
+  };
+  delete (env as NodeJS.ProcessEnv).Path;
+  return {
+    root,
+    env,
+    sentinelLog,
+    nodeLog,
+    bunLog,
+    loginBin,
+    shellPath: bashPathForShell(sentinelPath),
+  };
+}
+
+function runPathProbe(command: string, env: NodeJS.ProcessEnv, shellPath: string) {
+  return spawnSync(bashPath, ['-c', `SHELL='${shellPath}'; export SHELL; ${command}`], {
+    env,
+    encoding: 'utf8',
+  });
+}
+
+describe('Claude Code PATH probing', () => {
+  it('skips the login shell when node already resolves', () => {
+    const fixture = createPathProbeFixture();
+    try {
+      const head = runPathProbe(claudeHook(['probe']), fixture.env, fixture.shellPath);
+      expect(head.status).toBe(0);
+      expect(existsSync(fixture.sentinelLog)).toBe(false);
+      expect(readFileSync(fixture.nodeLog, 'utf8')).toBe('fake-node\n');
+      writeFileSync(fixture.nodeLog, '');
+      const base = runPathProbe(claudeHook(['probe']).replace(
+        "node -e 'process.exit(0)' >/dev/null 2>&1 && bun --version >/dev/null 2>&1 || ",
+        '',
+      ), fixture.env, fixture.shellPath);
+      expect(base.status).toBe(0);
+      expect(readFileSync(fixture.sentinelLog, 'utf8')).toBe('sentinel\n');
+      expect(readFileSync(fixture.nodeLog, 'utf8')).toBe('fake-node\n');
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it('uses the login shell when inherited node is unusable', () => {
+    const fixture = createPathProbeFixture({ loginPath: true, inheritedNodeUsable: false });
+    try {
+      const loginBin = fixture.loginBin;
+      writeFileSync(path.join(loginBin, 'node'), `#!/bin/sh\nbun --version >/dev/null 2>&1 || exit 98\nprintf '%s\\n' fake-node >> '${bashPathForShell(fixture.nodeLog)}'\nprintf 'fake-node\\n'\n`);
+      chmodSync(path.join(loginBin, 'node'), 0o755);
+      writeFileSync(path.join(loginBin, 'bun'), `#!/bin/sh\nprintf '%s\\n' login-bun >> '${bashPathForShell(fixture.bunLog)}'\nprintf '1.0.0\\n'\n`);
+      chmodSync(path.join(loginBin, 'bun'), 0o755);
+      const head = runPathProbe(claudeHook(['probe']), fixture.env, fixture.shellPath);
+      expect(head.status).toBe(0);
+      expect(readFileSync(fixture.sentinelLog, 'utf8')).toBe('sentinel\n');
+      expect(readFileSync(fixture.nodeLog, 'utf8')).toBe('fake-node\n');
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it('uses the login shell when bun is unusable in inherited PATH', () => {
+    const fixture = createPathProbeFixture({ loginPath: true, inheritedBun: false });
+    try {
+      const loginBin = fixture.loginBin;
+      writeFileSync(path.join(loginBin, 'node'), `#!/bin/sh\nbun --version >/dev/null 2>&1 || exit 98\nprintf '%s\\n' fake-node >> '${bashPathForShell(fixture.nodeLog)}'\nprintf 'fake-node\\n'\n`);
+      chmodSync(path.join(loginBin, 'node'), 0o755);
+      writeFileSync(path.join(loginBin, 'bun'), `#!/bin/sh\nprintf '%s\\n' login-bun >> '${bashPathForShell(fixture.bunLog)}'\nprintf '1.0.0\\n'\n`);
+      chmodSync(path.join(loginBin, 'bun'), 0o755);
+      // Keep /usr/bin on PATH so the bare `bash` still resolves on CI; inherited-bin stays first, so its unusable bun is what the probe hits.
+      const head = runPathProbe(claudeHook(['probe']), fixture.env, fixture.shellPath);
+      expect(head.status).toBe(0);
+      expect(readFileSync(fixture.sentinelLog, 'utf8')).toBe('sentinel\n');
+      expect(readFileSync(fixture.nodeLog, 'utf8')).toBe('fake-node\n');
+      expect(readFileSync(fixture.bunLog, 'utf8')).toBe('login-bun\n');
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  });
+});
+
 const codexHook = (tail: string[]) => buildShellCommand({
   host: 'codex-cli', requireFile: 'bun-runner.js', requireFileSecondary: 'worker-service.cjs',
   trailingCommand: ccTrailing(...tail), notFoundMessage: 'claude-mem: plugin scripts not found',
